@@ -26,7 +26,7 @@ ffmpeg clip ──────────HTTPS PUT (signed URL)──► Storag
                                                 admin-users edge function ◄──────────┘ (invite/remove users)
 ```
 - No custom backend server. The browser talks directly to Supabase's auto-generated REST API (PostgREST) through `@supabase/supabase-js`. Security is enforced in the database with Row Level Security (RLS).
-- Edge functions exist only where the logic needs the all-powerful service-role key: device ingest and user management.
+- Edge functions exist only where the logic needs the service-role key, which bypasses RLS: device ingest and user management.
 - Cameras make outbound HTTPS calls only, so no inbound ports need to be opened on the site network.
 
 ---
