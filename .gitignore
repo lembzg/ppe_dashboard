@@ -1,3 +1,24 @@
+# Secrets
 .env
 .env.*
+device.env
+
+# Supabase CLI local state
 supabase/.temp
+supabase/.branches
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Node
+node_modules/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
