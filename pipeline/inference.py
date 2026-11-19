@@ -2,8 +2,8 @@
 """
 PPE / geometry / proximity scenario tracker with pathway segmentation.
 
-Ported 1-for-1 from Inference_Script.ipynb (scenario_tracker_v1_fix6) and
-Path_Segmentation_Script.ipynb. The detection, tracking, scoring and drawing
+Ported 1-for-1 from notebooks/Inference_Script.ipynb (scenario_tracker_v1_fix6) and
+notebooks/Path_Segmentation_Script.ipynb. The detection, tracking, scoring and drawing
 logic is the notebook code unchanged. Only these were changed:
 
   - Google Drive paths and RUN_NAME / DEVICE come from command-line options.
@@ -1253,7 +1253,7 @@ CALIBRATION_Y_MIN = float(valid_range["coordinate_y_px_min"])
 CALIBRATION_Y_MAX = float(valid_range["coordinate_y_px_max"])
 
 
-# ── Pathway segmentation (Path_Segmentation_Script.ipynb) ─────────────────────
+# ── Pathway segmentation (notebooks/Path_Segmentation_Script.ipynb) ─────────────────────
 
 def run_path_segmentation(
     image,

@@ -1,6 +1,6 @@
 # Detection pipeline
 
-`inference.py` is `Inference_Script.ipynb` and `Path_Segmentation_Script.ipynb`
+`inference.py` is `notebooks/Inference_Script.ipynb` and `notebooks/Path_Segmentation_Script.ipynb`
 ported 1-for-1 into one script. The detection, tracking and event logic is the
 notebook code unchanged; only the Drive paths became command-line options and
 the Colab-only lines were removed. See the docstring at the top of the file.

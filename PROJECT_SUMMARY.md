@@ -10,7 +10,7 @@ ppe_dashboard/
 ├─ frontend/            React 19 + Vite single-page app (~2,500 lines)
 ├─ pipeline/            Python detection pipeline (YOLO + tracker) that reports to the backend
 ├─ .mcp.json            Supabase MCP server config for Claude Code
-└─ Untitled0 (1).ipynb  original Colab notebook the tracker logic came from
+└─ notebooks/          Colab notebooks the pipeline was ported from
 ```
 The git history has 3 commits. The latest, "Config and vid upload and view", replaced an earlier plain-JS mock (`frontend-mock/`) with the React app and added the pipeline, edge functions and later migrations.
 

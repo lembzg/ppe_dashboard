@@ -1,4 +1,4 @@
-# Versions from the Colab run of Inference_Script.ipynb (scenario_tracker_v1_fix6).
+# Versions from the Colab run of notebooks/Inference_Script.ipynb (scenario_tracker_v1_fix6).
 # Pinned because BoT-SORT tracking behaviour can change between ultralytics releases.
 ultralytics==8.4.176
 lap==0.5.13
