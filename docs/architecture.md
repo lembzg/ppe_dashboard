@@ -1,22 +1,26 @@
 # PPE Safety Dashboard: full project summary
 
 ## What it is
-A multi-tenant web dashboard for industrial site safety. Cameras running an object-detection model detect safety violations (currently a missing high-vis vest and a person too close to a moving vehicle). The violations are reported to a Supabase backend and shown to site managers as incidents, scores, breakdowns by shift and zone, and video clips. My task was building the dashboard; the focus is the dashboard and its design choices. The safety score algorithm is NOT final. The current formula is a placeholder (details below).
+A multi-tenant web dashboard for industrial site safety. Cameras running an object-detection model detect safety violations. The target violations are a missing high-vis vest and a person too close to a moving vehicle; the pipeline currently reports only the second (see section 5). The violations are reported to a Supabase backend and shown to site managers as incidents, scores, breakdowns by shift and zone, and video clips. My task was building the dashboard; the focus is the dashboard and its design choices. The safety score algorithm is NOT final. The current formula is a placeholder (details below).
 
 ## Repository layout
 ```
 ppe_dashboard/
-├─ supabase/            backend: config.toml, 5 SQL migrations, 2 edge functions (Deno/TypeScript)
-├─ frontend/            React 19 + Vite single-page app (~2,500 lines)
-├─ pipeline/            Python detection pipeline (YOLO + tracker) that reports to the backend
-├─ .mcp.json            Supabase MCP server config for Claude Code
-└─ notebooks/          Colab notebooks the pipeline was ported from
+├─ supabase/            backend: config.toml, 6 SQL migrations, 2 edge functions (Deno/TypeScript)
+├─ frontend/            React 19 + Vite single-page app (~2,500 lines of JS/JSX)
+├─ pipeline/            Python detection pipeline (YOLO + tracker) and device agent that reports to the backend
+├─ notebooks/           Colab notebooks the pipeline was ported from
+├─ docs/                this document
+├─ .github/workflows/   GitHub Pages deploy for the frontend
+├─ .mcp.json            Supabase MCP server config for coding agents
+├─ .codex/config.toml   the same MCP server config, in Codex format
+└─ README.md            setup and running instructions
 ```
-The git history has 3 commits. The latest, "Config and vid upload and view", replaced an earlier plain-JS mock (`frontend-mock/`) with the React app and added the pipeline, edge functions and later migrations.
+Run `git log` for the history. An early commit replaced a plain-JS mock (`frontend-mock/`) with the React app.
 
 ## Architecture
 ```
-Camera / Jetson (or replay script)                 Supabase                          Browser
+Jetson (device_agent.py)                           Supabase                          Browser
 YOLO + BoT-SORT tracker ──HTTPS POST JSON──► ingest edge function ──► Postgres ◄── React dashboard
 ffmpeg clip ──────────HTTPS PUT (signed URL)──► Storage bucket ◄──signed URL───┘     │
                                                 admin-users edge function ◄──────────┘ (invite/remove users)
@@ -40,17 +44,17 @@ organisations
  ├─ violation_types  (code, label, severity_points ≥ 0; unique per org)
  └─ sites            (name, timezone, default Europe/London)
      ├─ shifts           (name, starts_at, ends_at as time; may cross midnight)
-     ├─ score_configs    (baseline_score default 100, score_window 'daily'|'weekly'; one per site) — prepared for the future algorithm, not used yet
-     ├─ site_daily_stats (site_id, day, people_observed) — added later
+     ├─ score_configs    (baseline_score default 100, score_window 'daily'|'weekly'; one per site): prepared for the future algorithm, not used yet
+     ├─ site_daily_stats (site_id, day, people_observed): added later
      └─ zones            (name, zone_type)
          └─ devices          (serial unique, model, key_hash, last_heartbeat)
-             ├─ device_sessions  (one per processed recording / tracker run, people_observed) — added later
-             └─ incidents        (zone_id, device_id, shift_id, session_id, track_id, started_at, ended_at, status open|closed)
+             ├─ device_sessions  (one per processed recording / tracker run, people_observed): added later
+             └─ incidents        (zone_id, device_id, shift_id, session_id, track_id, episode_id, started_at, ended_at, status open|closed)
                  ├─ violations      (violation_type_id, first_seen_at, last_seen_at, confidence 0–1, vote_ratio 0–1; unique per incident+type)
                  └─ incident_clips  (storage_path unique, duration_s, blurred)
 ```
 - All keys are UUIDs. Times are `timestamptz`. Foreign keys cascade on delete. An incident's shift is set to null if the shift is deleted.
-- **One incident = one tracked person in one session on one device.** Unique key `(device_id, session_id, track_id)`. Each violation type appears at most once per incident; repeated episodes are merged.
+- **One incident = one event episode in one session on one device.** Unique key `(device_id, session_id, episode_id)`, since migration `20261104170000_incident_episodes.sql`. Before that the key was `(device_id, session_id, track_id)`, one incident per tracked person; that migration backfilled existing rows with `episode_id = 'track:<track_id>'`, and the ingest function still uses that value when a client sends no `episode_id`. The same person can now have several incidents in one session. Each violation type appears at most once per incident.
 - RLS is enabled on every table.
 - A private storage bucket `incident-clips` is created.
 
@@ -74,14 +78,15 @@ organisations
 
 ### Edge function `ingest` (for devices)
 - JWT verification is off. Devices authenticate with the headers `x-device-serial` and `x-device-key`. The function SHA-256 hashes the key and compares it against `devices.key_hash` with a constant-time (`timingSafeEqual`) comparison. It uses the service-role client.
-- `POST /ingest/session`: body `{session_id, recording, started_at, ended_at, people_observed, incidents:[{track_id, violations:[{code, first_seen_at, last_seen_at, confidence, vote_ratio}]}]}`.
+- `POST /ingest/session`: body `{session_id, recording, started_at, ended_at, people_observed, incidents:[{track_id, episode_id?, violations:[{code, first_seen_at, last_seen_at, confidence, vote_ratio}]}]}`.
   - Maps violation codes to the org's `violation_types`. **Unknown codes are skipped, not rejected**, logged, and returned as `skipped_codes`.
   - Rejects with 409 if the session id belongs to another device.
   - Upserts `device_sessions`.
   - Assigns each incident to a **shift using the site's local time**, handling overnight shifts that cross midnight.
-  - **Upserts** incidents (on `device_id, session_id, track_id`) and violations (on `incident_id, violation_type_id`), so **retries are idempotent**.
+  - Rejects duplicate `episode_id`s within one session with 400.
+  - **Upserts** incidents (on `device_id, session_id, episode_id`) and violations (on `incident_id, violation_type_id`), so **retries are idempotent**.
   - Calls `refresh_site_daily_stats` and updates the heartbeat.
-  - Returns the saved incident ids by track id.
+  - Returns the saved incidents (`id`, `track_id`, `episode_id`) and `skipped_codes`.
 - `POST /ingest/clip`: checks that the incident belongs to this device, creates a **signed upload URL** for `<serial>/<incident_id>.mp4`, and upserts the `incident_clips` row (before the upload happens).
 - `POST /ingest/heartbeat`: sets `last_heartbeat`.
 
@@ -94,18 +99,18 @@ organisations
 
 ## 2. Device authentication: per-camera hashed keys (headline design choice)
 - When an admin adds a camera, or clicks "Replace key", the browser generates a **random 256-bit key** (`crypto.getRandomValues`, 32 bytes, base64url, 43 characters).
-- Only its **SHA-256 hash** is stored in `devices.key_hash`. The plain key is **shown once** in the UI as `DEVICE_KEY_<serial>=<key>` to paste into the device's `pipeline/.env`. It is never stored server-side.
+- Only its **SHA-256 hash** is stored in `devices.key_hash`. The plain key is **shown once** in the UI. It is never stored server-side. On the device it goes in `pipeline/device.env` as `DEVICE_KEY`, next to `DEVICE_SERIAL`. (The UI still displays it as `DEVICE_KEY_<serial>=<key>` with a hint to paste it into `pipeline/.env`; that hint predates `device.env`.)
 - Each request sends serial + key. The server hashes the key and compares it in constant time, which defeats timing attacks.
 - Why: a database leak can't be used to impersonate cameras. Each device has its own key, so one compromised camera doesn't expose the others. "Replace key" revokes a stolen device instantly. Devices can't do interactive logins.
 - Why plain SHA-256 instead of bcrypt: the key is 256 bits of randomness, not a guessable human password, so slow hashing isn't needed.
 - Defence in depth: the `key_hash` column is revoked from client roles.
-- Known weakness: the key is plaintext in `.env` on the device, so physical theft exposes it. Mitigation: rotate the key.
+- Known weakness: the key is plaintext in `pipeline/device.env` on the device, so physical theft exposes it. Mitigation: rotate the key.
 
 ## 3. Video clips (Supabase Storage)
 - Clips live in a private bucket. The database stores only the path.
 - Upload: the device asks `/ingest/clip`, receives a one-time **signed upload URL**, and PUTs the MP4 straight to Storage. The video doesn't pass through the function.
 - Viewing: the dashboard drawer requests a **signed download URL valid for 1 hour**. Storage RLS only issues it to members of the incident's org.
-- Clips are cut by ffmpeg: H.264, 720p, CRF 28, no audio, faststart, ±2 s padding, max 20 s.
+- Clips are cut by ffmpeg from the annotated video (boxes and states drawn on): H.264, 720p, CRF 28, no audio, faststart, ±2 s padding, max 20 s.
 - The `blurred` flag exists. The pipeline currently always sends `false`, so face blurring isn't implemented.
 - Known gap: the clip row is written before the upload, so a failed upload leaves a row with no file (the UI shows "Clip unavailable").
 
@@ -146,7 +151,7 @@ organisations
 
 ### Top bar and sidebar
 - Scope breadcrumb menus Organisation / Site / Zone. **Currently cosmetic**: the selections are local state and don't filter data yet.
-- Date, period switch, "Live" indicator with "X of Y cameras online" and "Last event HH:MM". **Not actually real-time**: data loads at sign-in and refreshes after configuration changes.
+- Date, period switch, "Live" indicator with "X of Y cameras online" and "Last event HH:MM". **Not actually real-time**: data loads at sign-in, reloads every 60 seconds by polling, and refreshes after configuration changes.
 - An **Export** button exists but does nothing yet.
 - The sidebar shows the user's initials, email, role and Sign out.
 
@@ -169,18 +174,25 @@ organisations
 ---
 
 ## 5. Detection pipeline (context): `pipeline/`
-- Python: `ultralytics` (YOLO), `lap`, `opencv-python-headless`, `numpy`, `requests`, `python-dotenv`.
-- `process_recordings.py data/videos [--upload] [--clips] [--annotate] [--calibration json] [--distance-m 2.0] [--timezone] [--force] [--device]` runs over **recorded video files** and reports the same way a live device would. A live Jetson loop is not in the repo yet; the README says the Jetson Orin Nano uses the same ingest endpoint.
-- Recording names encode the device and start time: `2026_08_18_FMDC1_00_20260818082151.mp4` → serial `FMDC1_00`, started 2026-08-18 08:21:51 site time. **The session id is a deterministic UUIDv5** of serial + name, so re-uploading updates rather than duplicates.
-- Model: custom YOLO `best.pt` with 3 classes (0 Person, 1 Safety_Vest, 2 Vehicle), image size 960, BoT-SORT tracking. A fresh model is loaded per recording so track ids don't carry over.
-- `ScenarioTracker` (ported from a Colab notebook) produces explainable event episodes:
-  - **VEST_MISSING**: vests are associated to a person's torso box. Evidence counts only on frames where the person's geometry is usable (not too small, not cut off at the edge). It needs ≥10 valid observations within a 30-frame history; ≤15% vest presence → review/missing.
-  - **PERSON_VEHICLE_PROXIMITY**: the distance between person and vehicle is estimated from a camera calibration file or by assuming a 170 cm person height. Threshold 2 m. Alerts only if the vehicle is moving or recently moving, and the condition persists for 8 frames out of 15. **Vehicle riders/operators are recognised and suppressed.** Confidence is a weighted mix of detection, geometry, persistence and motion.
-  - People observed = person tracks lasting ≥1 s.
-- Results are saved to `data/outputs/<recording>/` (`events.json`, `summary.json`). Already-processed recordings are skipped unless `--force` is given.
-- `build_incidents()` groups events per track → one incident per person, one violation per type (merged episodes, max confidence, mean vote ratio). Event types map to codes: `VEST_MISSING → ppe_no_vest`, `PERSON_VEHICLE_PROXIMITY → person_near_vehicle`.
-- `IngestClient` sends `/session`, then for each incident `/clip` + PUT the file. `.env` holds `INGEST_URL` and `DEVICE_KEY_<serial>`.
-- No offline retry queue: a network failure raises an error.
+- Python: `ultralytics` (YOLO, pinned to 8.4.176), `lap`, `requests`; OpenCV, NumPy and tqdm come in through `ultralytics`. `config.py` also imports `python-dotenv`, which `requirements.txt` does not list.
+- Flat modules, no package:
+  - `config.py`: `load_config()` reads `pipeline/device.env` and fails if `INGEST_URL`, `DEVICE_SERIAL`, `DEVICE_KEY`, `CAMERA_SOURCE`, `MODEL` or `CALIBRATION` is missing. `MODEL` and `CALIBRATION` are resolved relative to `pipeline/` and must exist.
+  - `inference.py`: the scenario tracker, a port of `notebooks/Inference_Script.ipynb` plus the optional path segmentation from `notebooks/Path_Segmentation_Script.ipynb`. Processes one video file per run and writes `outputs/<run-name>/`: `annotated_scenario_tracker.mp4`, `frame_scenario_state.jsonl`, `scenario_events.json`, `scenario_summary.json`. A run name can't be reused.
+  - `clips.py`: `cut_clip()` re-encodes a browser-playable clip with ffmpeg and measures it with ffprobe.
+  - `ingest_client.py`: `IngestClient` with `report_session()`, `upload()` (POST `/clip`, then PUT to the signed URL) and `heartbeat()`. Running the file directly sends one heartbeat.
+  - `device_agent.py`: the entry point. Runs `inference.py` on `CAMERA_SOURCE` (or reuses an existing run with `--run-dir`), builds incidents from the events, reports the session, then cuts and uploads one clip per incident (skipped with `--metadata-only`).
+  - There is no separate incidents module; incident building lives in `device_agent.py`.
+- The agent processes a recorded video file. A live camera capture loop is not in the repo yet.
+- Recording start time comes from the last 14 digits of the file name, read in `CAMERA_TIMEZONE` (default `Europe/London`): `FMDC1_00_20261012202913.mp4` started 2026-10-12 20:29:13 local time. `RECORDING_STARTED_AT` (ISO 8601 with offset) overrides it.
+- The session id is a random UUIDv4 stored in `<run-dir>/session_id.txt`. Re-reporting the same run directory reuses it, so retries update rather than duplicate. Processing the same video again in a new run creates a new session.
+- Model: custom YOLO `best.pt` with 3 classes (0 Person, 1 Safety_Vest, 2 Vehicle), image size 960, BoT-SORT tracking (`botsort.yaml`).
+- The scenario tracker produces explainable state per person and event episodes:
+  - **Vest state**: vests are associated to a person's torso box. Evidence counts only on frames where the person's geometry is usable (not too small, not cut off at the edge). It needs ≥10 valid observations within a 30-frame history; ≥60% vest presence → `VEST_PRESENT`, ≤15% → `VEST_REVIEW`. This state is drawn on the video and logged per frame, but no event is created for it, so missing vests are not reported to the backend yet.
+  - **PERSON_VEHICLE_PROXIMITY**: the distance between person and vehicle is estimated from the per-camera calibration lookup (`y_pixel_to_height_scale_lookup.json`, reference person height 176 cm). Threshold 2 m. The condition must persist for 8 of the last 15 frames. The tracker contains vehicle-motion and rider/operator suppression checks, but a block marked `TEST ONLY` in `inference.py` currently bypasses the geometry, rider and motion checks, so alerts are test events. Confidence is a weighted mix of detection, geometry, persistence and motion.
+- `device_agent.py` maps `PERSON_VEHICLE_PROXIMITY → person_near_vehicle`. Each event becomes one incident with `episode_id` = the event id and one violation (first/last seen, maximum confidence). Other event types are dropped.
+- People observed = person tracks seen for at least one second's worth of frames.
+- The agent checks that the run's video matches `CAMERA_SOURCE`, saves the backend response to `<run-dir>/report_response.json`, and prints any `skipped_codes`.
+- No offline retry queue: a network failure raises an error. The agent does not send periodic heartbeats; `/session` updates the heartbeat, and `python3 ingest_client.py` sends one by hand.
 
 ---
 
@@ -190,8 +202,8 @@ organisations
 3. **Per-camera random keys stored as SHA-256 hashes**: shown once, rotatable, constant-time compare, hash column hidden from clients.
 4. **Service-role key never in the browser**: user management goes through an edge function that verifies the caller is an admin.
 5. **Invite links instead of emails**: works without an SMTP provider.
-6. **One incident per tracked person** rather than per frame. Violations merged per type.
-7. **Idempotent ingest**: deterministic session ids, upserts on natural keys, and stats recomputed rather than incremented, so retries never duplicate or double-count.
+6. **One incident per event episode** rather than per frame (per tracked person before migration `20261104170000_incident_episodes.sql`). One violation row per type per incident.
+7. **Idempotent ingest**: a session id kept per run directory, upserts on natural keys, and stats recomputed rather than incremented, so retries never duplicate or double-count.
 8. **Fault-tolerant ingest**: unknown violation codes are skipped and reported back, rather than failing the batch.
 9. **Timezone-correct**: shift assignment and day boundaries use each site's timezone, and overnight shifts are supported.
 10. **Clips in object storage with signed URLs**: one-time upload links for devices, 1-hour playback links for viewers, access tied to org membership.
@@ -203,8 +215,9 @@ organisations
 ## 7. Not done yet / known limitations
 - **Safety score algorithm**: the current formula is a placeholder. `score_configs` is unused, and severity points are only bucketed, not used directly.
 - Only the first site is shown in detail. The Org/Site/Zone scope menus are cosmetic.
-- Not real-time (Supabase Realtime is available but unused). The "Live" badge reflects data at load time.
+- Not real-time (Supabase Realtime is available but unused). The "Live" badge reflects data from the last 60-second poll.
 - Export button, scheduled reports and the benchmark panel are placeholders.
-- A live Jetson capture loop isn't in the repo (only the recording replay). No offline retry queue. Periodic heartbeats are needed for a live device.
+- A live Jetson capture loop isn't in the repo: `device_agent.py` processes one recorded video per run. No offline retry queue. No periodic heartbeats, so a camera shows offline 10 minutes after its last report.
 - Clip row written before the upload. No retention or cleanup policy (storage quota). Face blurring not implemented.
-- Only two violation types are detected by the model so far (missing vest, person near moving vehicle). Others can be configured but are never reported.
+- The pipeline reports only `person_near_vehicle`. Vest state is computed but produces no event, so `ppe_no_vest` is never sent, although the Configuration page lists it as "Detected: By cameras". Other types can be configured but are never reported.
+- The `TEST ONLY` bypass in `inference.py` disables the geometry, rider and motion checks for proximity alerts.
