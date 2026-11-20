@@ -8,6 +8,7 @@ import {
   mondayOf, newestFirst, parseDate, toMinutes,
 } from './dates.js';
 import { MINUS, mean, median } from './format.js';
+import { scoreOf } from './score.js';
 
 const RECENT_INCIDENT_LIMIT = 5;
 const PERIODS = ['today', 'week', 'month'];
@@ -23,8 +24,26 @@ export function shiftContains(shift, time) {
   return start < end ? minute >= start && minute < end : minute >= start || minute < end;
 }
 
+// Narrows a loaded dataset to one zone of the current site: its incidents, its
+// cameras and the zone itself. Site scores (ranking, site comparison) and people
+// observed stay site-wide, as they aren't recorded per zone.
+export function scopeToZone(data, zoneName) {
+  if (!zoneName || !data.zones.some((zone) => zone.name === zoneName)) return data;
+  const zone = data.zones.find((candidate) => candidate.name === zoneName);
+  return {
+    ...data,
+    zones: [zone],
+    cameras: data.cameras.filter((camera) => zone.cameras.includes(camera.id)),
+    dailyRecords: data.dailyRecords.map((record) => ({
+      ...record,
+      incidents: record.incidents.filter((incident) => incident.zone === zoneName),
+    })),
+  };
+}
+
 export function createDerivations(data) {
   const today = data.clock.date;
+  const baseline = data.baseline;
   const clockTime = data.clock.time;
   const recordsByDate = new Map(data.dailyRecords.map((record) => [record.date, record]));
   const violationTypeByName = new Map(data.violationTypes.map((type) => [type.name, type]));
@@ -42,7 +61,7 @@ export function createDerivations(data) {
   }
 
   function scoreFor(incidents) {
-    return Math.max(0, 100 - incidents.reduce((total, incident) => total + deductionOf(incident), 0));
+    return scoreOf(incidents.reduce((total, incident) => total + deductionOf(incident), 0), baseline);
   }
 
   function incidentsOn(dateKey) {
@@ -179,13 +198,9 @@ export function createDerivations(data) {
       .sort((a, b) => a.score - b.score || b.count - a.count);
   }
 
-  function deriveRanking(period, siteScore) {
+  function deriveRanking(period) {
     const rows = data.sites
-      .map((site) => ({
-        id: site.id,
-        name: site.name,
-        score: site.id === data.currentSiteId ? siteScore : site.scores[period],
-      }))
+      .map((site) => ({ id: site.id, name: site.name, score: site.scores[period] }))
       .sort((a, b) => b.score - a.score);
     const scores = rows.map((row) => row.score);
     return { rows, average: Math.round(mean(scores)), median: Math.round(median(scores)) };
@@ -193,11 +208,11 @@ export function createDerivations(data) {
 
   // A day's incidents in time order, each with its shift and the site score after it.
   function incidentsWithContext(dateKey) {
-    let runningScore = 100;
+    let runningPoints = 0;
     return incidentsOn(dateKey).map((incident) => {
-      runningScore = Math.max(0, runningScore - deductionOf(incident));
+      runningPoints += deductionOf(incident);
       const shift = shiftOf(incident.time);
-      return { scoreAfter: runningScore, shift: shift ? shift.name : MINUS, ...incident };
+      return { scoreAfter: scoreOf(runningPoints, baseline), shift: shift ? shift.name : MINUS, ...incident };
     });
   }
 
@@ -213,13 +228,13 @@ export function createDerivations(data) {
     if (period === 'today') {
       const nowMinute = toMinutes(clockTime);
       const stepsFor = (dateKey, untilMinute) => {
-        let score = 100;
-        const steps = [{ minute: 0, score, count: 0, severity: null }];
+        let points = 0;
+        const steps = [{ minute: 0, score: 100, count: 0, severity: null }];
         incidentsOn(dateKey).forEach((incident) => {
           const minute = toMinutes(incident.time);
           if (minute > untilMinute) return;
-          score = Math.max(0, score - deductionOf(incident));
-          steps.push({ minute, score, count: steps.length, severity: incident.severity });
+          points += deductionOf(incident);
+          steps.push({ minute, score: scoreOf(points, baseline), count: steps.length, severity: incident.severity });
         });
         return steps;
       };
@@ -281,13 +296,7 @@ export function createDerivations(data) {
 
   // Scores for every site in every period, for the Reports page.
   function deriveSiteComparison() {
-    const rows = data.sites.map((site) => {
-      const scores = {};
-      PERIODS.forEach((period) => {
-        scores[period] = site.id === data.currentSiteId ? periodScore(periodWindow(period).dates) : site.scores[period];
-      });
-      return { id: site.id, name: site.name, scores };
-    }).sort((a, b) => b.scores.today - a.scores.today);
+    const rows = data.sites.map((site) => ({ id: site.id, name: site.name, scores: site.scores })).sort((a, b) => b.scores.today - a.scores.today);
     const summary = (reduce) => {
       const values = {};
       PERIODS.forEach((period) => { values[period] = Math.round(reduce(rows.map((row) => row.scores[period]))); });
@@ -312,7 +321,7 @@ export function createDerivations(data) {
       types: deriveTypes(incidents),
       shifts: deriveShifts(window, incidents),
       zones: deriveZones(window, incidents),
-      ranking: deriveRanking(period, kpis.score),
+      ranking: deriveRanking(period),
       recent: incidentsWithContext(today).reverse().slice(0, RECENT_INCIDENT_LIMIT),
       live: {
         camerasOnline: data.cameras.filter((camera) => camera.online).length,

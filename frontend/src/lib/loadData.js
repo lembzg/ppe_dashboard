@@ -4,6 +4,7 @@
  */
 import { supabase } from './supabase.js';
 import { addDays, byTime, datesBetween, firstOfPreviousMonth, localParts, mondayOf } from './dates.js';
+import { DEFAULT_BASELINE, scoreOf as scoreOfPoints } from './score.js';
 
 const SEVERITIES = {
   Critical: { rank: 4 },
@@ -59,7 +60,7 @@ function incidentRecord(row, timeZone) {
       time: local.time,
       type: violations[0].label,
       severity: severityOf(violations[0].severity_points),
-      // Score = max(0, 100 - total points of every violation in the window).
+      // Every violation's points count towards the window's score (see score.js).
       points: violations.reduce((total, violation) => total + violation.severity_points, 0),
       zone: row.zones.name,
       camera: row.devices.serial,
@@ -84,11 +85,11 @@ function groupByDate(records) {
   return byDate;
 }
 
-function scoreOf(incidents) {
-  return Math.max(0, 100 - incidents.reduce((total, incident) => total + incident.points, 0));
+function scoreOf(incidents, baseline) {
+  return scoreOfPoints(incidents.reduce((total, incident) => total + incident.points, 0), baseline);
 }
 
-function periodScores(byDate, today) {
+function periodScores(byDate, today, baseline) {
   const windows = {
     today: [today],
     week: datesBetween(mondayOf(today), today),
@@ -96,25 +97,29 @@ function periodScores(byDate, today) {
   };
   const scores = {};
   Object.keys(windows).forEach((period) => {
-    scores[period] = scoreOf(windows[period].flatMap((dateKey) => byDate.get(dateKey) || []));
+    scores[period] = scoreOf(windows[period].flatMap((dateKey) => byDate.get(dateKey) || []), baseline);
   });
   return scores;
 }
 
 // asOf ('YYYY-MM-DD') shows the dashboard as it looked at the end of that day,
 // for demos on recorded footage. Without it the dashboard shows the site's today.
-export async function loadDashboardData(user, asOf = null) {
+// siteId picks the site shown in detail; unknown or missing means the first site.
+export async function loadDashboardData(user, asOf = null, siteId = null) {
   const profile = await must(supabase.from('profiles').select('role, org_id').eq('id', user.id).maybeSingle());
   if (!profile) throw new Error('This account has no profile yet. Ask an admin to add you to an organisation.');
 
-  const [organisation, sites, violationTypes] = await Promise.all([
+  const [organisation, sites, violationTypes, scoreConfigs] = await Promise.all([
     must(supabase.from('organisations').select('id, name').eq('id', profile.org_id).single()),
     must(supabase.from('sites').select('id, name, timezone, zones(id, name, devices(serial, last_heartbeat)), shifts(name, starts_at, ends_at)').order('name')),
     must(supabase.from('violation_types').select('label, code, severity_points')),
+    must(supabase.from('score_configs').select('site_id, baseline_score')),
   ]);
   if (!sites.length) throw new Error('No sites are set up for this organisation yet.');
 
-  const current = sites[0];
+  const baselineBySite = new Map(scoreConfigs.map((row) => [row.site_id, row.baseline_score]));
+  const baselineOf = (site) => baselineBySite.get(site.id) ?? DEFAULT_BASELINE;
+  const current = sites.find((site) => site.id === siteId) || sites[0];
   const localNow = (timeZone) => (asOf ? { date: asOf, time: '23:59' } : localParts(new Date(), timeZone));
   const now = localNow(current.timezone);
   const firstDate = firstOfPreviousMonth(now.date);
@@ -154,11 +159,11 @@ export async function loadDashboardData(user, asOf = null) {
     sites: sites.map((site) => ({
       id: site.id,
       name: site.name,
-      scores: site.id === current.id ? null : periodScores(groupByDate(bySite.get(site.id)), localNow(site.timezone).date),
+      scores: periodScores(groupByDate(bySite.get(site.id)), localNow(site.timezone).date, baselineOf(site)),
     })),
     currentSiteId: current.id,
+    baseline: baselineOf(current),
     currentUser: { id: user.id, name: user.email, role: profile.role },
-    scheduledReports: [],
     clock: { date: now.date, time: now.time, live: !asOf },
     dailyRecords,
   };

@@ -6,6 +6,13 @@ import { formatPoints } from '../lib/format.js';
 
 export const NO_FILTERS = { severity: 'all', zone: 'all', type: 'all' };
 
+export function applyFilters(incidents, filters) {
+  return incidents.filter((incident) =>
+    (filters.severity === 'all' || incident.severity === filters.severity) &&
+    (filters.zone === 'all' || incident.zone === filters.zone) &&
+    (filters.type === 'all' || incident.type === filters.type));
+}
+
 const COLUMNS = [
   { label: 'Time' }, { label: 'Event ID' }, { label: 'Violation' }, { label: 'Severity' }, { label: 'Zone' },
   { label: 'Camera' }, { label: 'Shift' }, { label: 'Points', numeric: true }, { label: 'Clip', numeric: true },
@@ -25,10 +32,7 @@ export default function IncidentsPage({ model, filters, setFilters }) {
   const allSeverityRef = useRef(null);
   const setFilter = (key, value) => setFilters({ ...filters, [key]: value });
 
-  const incidents = model.periodIncidents.filter((incident) =>
-    (filters.severity === 'all' || incident.severity === filters.severity) &&
-    (filters.zone === 'all' || incident.zone === filters.zone) &&
-    (filters.type === 'all' || incident.type === filters.type));
+  const incidents = applyFilters(model.periodIncidents, filters);
   const countLabel = incidents.length === model.periodIncidents.length
     ? String(incidents.length)
     : incidents.length + ' of ' + model.periodIncidents.length;

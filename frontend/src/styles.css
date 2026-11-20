@@ -454,6 +454,14 @@ button {
   background: var(--live);
 }
 
+.live-state.is-connecting {
+  color: var(--text-2);
+}
+
+.live-state.is-connecting .live-dot {
+  background: var(--text-3);
+}
+
 .live-meta {
   color: var(--text-3);
 }
@@ -1324,6 +1332,7 @@ button {
   color: var(--text-1);
   font-family: var(--font-mono);
   word-break: break-all;
+  white-space: pre-wrap;
   user-select: all;
 }
 

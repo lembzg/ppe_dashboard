@@ -1,12 +1,13 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { CaretIcon, CheckIcon } from './icons.jsx';
 
-// Organisation / site / zone breadcrumb menus. The open menu is held by the
-// dashboard so Escape and outside clicks can close it.
-export default function Scope({ data, openMenu, setOpenMenu }) {
-  const [organisationId, setOrganisationId] = useState(data.organisations[0].id);
-  const [siteId, setSiteId] = useState(data.currentSiteId);
-  const [zoneName, setZoneName] = useState(null); // null means All zones
+// Organisation / site / zone breadcrumb menus. Choosing a site loads it in detail;
+// choosing a zone narrows every page to it. A user belongs to one organisation, so
+// that menu only names it. The open menu is held by the dashboard so Escape and
+// outside clicks can close it.
+export default function Scope({ data, scope, openMenu, setOpenMenu }) {
+  const { siteId, selectSite, siteLoading, zoneName, selectZone, zones } = scope;
+  const organisationId = data.organisations[0].id;
   const containerRef = useRef(null);
 
   useLayoutEffect(() => {
@@ -23,20 +24,20 @@ export default function Scope({ data, openMenu, setOpenMenu }) {
       key: 'organisation',
       label: organisation.name,
       options: data.organisations.map((item) => ({ value: item.id, label: item.name, selected: item.id === organisationId })),
-      select: setOrganisationId,
+      select: () => {},
     },
     {
       key: 'site',
-      label: site.name,
+      label: siteLoading ? site.name + '…' : site.name,
       options: data.sites.map((item) => ({ value: item.id, label: item.name, selected: item.id === siteId })),
-      select: setSiteId,
+      select: (value) => { selectSite(value).catch(() => {}); },
     },
     {
       key: 'zone',
       label: zoneName || 'All zones',
       options: [{ value: '', label: 'All zones', selected: !zoneName }].concat(
-        data.zones.map((zone) => ({ value: zone.name, label: zone.name, selected: zone.name === zoneName }))),
-      select: (value) => setZoneName(value || null),
+        zones.map((zone) => ({ value: zone.name, label: zone.name, selected: zone.name === zoneName }))),
+      select: (value) => selectZone(value || null),
     },
   ];
 

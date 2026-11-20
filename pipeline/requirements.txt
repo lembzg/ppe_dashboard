@@ -5,3 +5,8 @@ lap==0.5.13
 
 # Ingest client. Also pulled in by ultralytics; listed because ingest_client.py imports it directly.
 requests>=2.32
+
+# config.py reads device.env with python-dotenv; inference.py uses tqdm for progress bars.
+# Neither is a dependency of ultralytics 8.4.176.
+python-dotenv>=1.0
+tqdm>=4.66

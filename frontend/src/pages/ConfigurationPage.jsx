@@ -10,12 +10,13 @@ import EditableTable from '../components/EditableTable.jsx';
 import { Panel, Severity } from '../components/ui.jsx';
 import { generateDeviceKey, sha256Hex } from '../lib/deviceKeys.js';
 import { severityOf } from '../lib/loadData.js';
+import { DEFAULT_BASELINE } from '../lib/score.js';
 import { supabase } from '../lib/supabase.js';
 
 const SERIAL_PATTERN = /^[A-Za-z0-9_-]+$/;
 const CODE_PATTERN = /^[a-z][a-z0-9_]*$/;
 const ONLINE_WINDOW_MS = 10 * 60 * 1000;
-// The codes the detection pipeline reports (pipeline/ppe_pipeline/ingest.py,
+// The codes the detection pipeline is built to report (pipeline/device_agent.py,
 // VIOLATION_CODES). Other types can be added, but nothing reports them until
 // the model and pipeline learn to detect them.
 const DETECTED_CODES = new Set(['person_near_vehicle', 'ppe_no_vest']);
@@ -42,14 +43,16 @@ async function callAdminUsers(route, body) {
 }
 
 async function loadConfig() {
-  const [sites, zones, devices, shifts, violationTypes, users] = await Promise.all([
+  const [sites, zones, devices, shifts, violationTypes, users, scoreConfigs] = await Promise.all([
     must(supabase.from('sites').select('id, name, timezone').order('name')),
     must(supabase.from('zones').select('id, site_id, name, zone_type').order('name')),
     must(supabase.from('devices').select('id, zone_id, serial, model, last_heartbeat').order('serial')),
     must(supabase.from('shifts').select('id, site_id, name, starts_at, ends_at').order('starts_at')),
     must(supabase.from('violation_types').select('id, code, label, severity_points').order('severity_points', { ascending: false })),
     must(supabase.from('profiles').select('id, email, role, created_at').order('email')),
+    must(supabase.from('score_configs').select('site_id, baseline_score')),
   ]);
+  const baselineBySite = new Map(scoreConfigs.map((row) => [row.site_id, row.baseline_score]));
   const daysAgo = (days) => new Date(Date.now() - days * 86400000).toISOString();
   const countSince = (type, sinceIso) => supabase
     .from('violations').select('id', { count: 'exact', head: true }).eq('violation_type_id', type.id).gte('last_seen_at', sinceIso)
@@ -59,7 +62,7 @@ async function loadConfig() {
     month: await countSince(type, daysAgo(30)),
   })));
   return {
-    sites,
+    sites: sites.map((site) => ({ ...site, baseline: String(baselineBySite.get(site.id) ?? DEFAULT_BASELINE) })),
     zones,
     devices,
     shifts: shifts.map((shift) => ({ ...shift, starts_at: shift.starts_at.slice(0, 5), ends_at: shift.ends_at.slice(0, 5) })),
@@ -161,8 +164,8 @@ export default function ConfigurationPage() {
     setSecret({
       panel: 'cameras',
       title: 'Device key for ' + serial,
-      hint: 'Copy it now: it is not stored and won’t be shown again. Put this line in pipeline/.env on the device.',
-      value: 'DEVICE_KEY_' + serial + '=' + key,
+      hint: 'Copy it now: it is not stored and won’t be shown again. Put these lines in pipeline/device.env on the device.',
+      value: 'DEVICE_SERIAL=' + serial + '\nDEVICE_KEY=' + key,
     });
   }
 
@@ -180,16 +183,21 @@ export default function ConfigurationPage() {
           columns={[
             { key: 'name', label: 'Name', input: { required: true, placeholder: 'Warehouse 2' } },
             { key: 'timezone', label: 'Time zone', width: '220px', input: { type: 'select', required: true, options: timeZoneOptions(site?.timezone) } },
+            { key: 'baseline', label: 'Points to zero', width: '128px', numeric: true, input: { type: 'number', required: true, min: 1 }, display: (row) => <span className="mono">{row.baseline}</span> },
             { key: 'zones', label: 'Zones', width: '96px', numeric: true, display: (row) => config.zones.filter((zone) => zone.site_id === row.id).length },
           ]}
           rows={config.sites}
-          newValues={{ name: '', timezone: 'Europe/London' }}
+          newValues={{ name: '', timezone: 'Europe/London', baseline: String(DEFAULT_BASELINE) }}
           canDelete={() => config.sites.length > 1}
           deleteWarning={(row) => 'Delete ' + row.name + '? Its zones, cameras, shifts and every incident recorded there are deleted too.'}
           onSave={async (values, row) => {
+            const baseline = Number(values.baseline);
+            if (!Number.isInteger(baseline) || baseline < 1) throw new Error('Points to zero must be a whole number, 1 or more.');
             const fields = { name: values.name.trim(), timezone: values.timezone };
+            let siteId = row?.id;
             if (row) await must(supabase.from('sites').update(fields).eq('id', row.id));
-            else await must(supabase.from('sites').insert({ ...fields, org_id: orgId }));
+            else siteId = (await must(supabase.from('sites').insert({ ...fields, org_id: orgId }).select('id').single())).id;
+            await must(supabase.from('score_configs').upsert({ site_id: siteId, baseline_score: baseline }, { onConflict: 'site_id' }));
             await changed();
           }}
           onDelete={async (row) => {
@@ -197,6 +205,10 @@ export default function ConfigurationPage() {
             await changed();
           }}
         />
+        <p className="panel-note">
+          The safety score starts at 100 for each day, shift or zone and falls with each violation’s points. Points to zero is
+          how many points take the site to 0: the default of 100 deducts one score point per violation point; 200 deducts half that.
+        </p>
       </Panel>
 
       <section className="panel" aria-label="Site">
